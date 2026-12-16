@@ -1,0 +1,4 @@
+[project]
+name = "layered-auth-fixture"
+version = "0.1.0"
+dependencies = ["fastapi", "sqlalchemy", "psycopg", "alembic"]

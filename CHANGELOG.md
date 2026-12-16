@@ -2,6 +2,25 @@
 
 Versions follow [semantic versioning](https://semver.org). While the version is `0.x`, check titles and severities may evolve based on real-world backend feedback.
 
+## [Unreleased]
+
+False alarms and a crash found by auditing a real layered, sync-SQLAlchemy FastAPI backend (110 migrations, ~50 object routes). Before: 5 blocking, all false; after: the remaining findings were confirmed by reading the code.
+
+### Fixed
+- **Crash (`ast_audit.py`):** a bare call whose name ends in `where` (`build_where(...)`) raised `AttributeError: 'Name' object has no attribute 'value'` in the Read-Modify-Write check and aborted the whole report.
+- **Silent coverage gaps:** files the running Python cannot parse (e.g. unparenthesized `except A, B:` on Python < 3.14) were skipped without a word, so routers, health probes and auth in them vanished from the audit. They are now reported as a warning, "Some Python files could not be parsed (audit incomplete)", with file and line.
+
+### Improved (false positives)
+- **Router-level auth at mount time:** `app.include_router(router, dependencies=[Depends(...)])`, inline or via a list variable, now protects that router's routes across modules (`from x import router as public_router`, `module.router`).
+- **Auth dependency names:** `owner`, `member`, `access` and `service_key` count as auth hints, so `Annotated[SiteAccess, Depends(site(OWNER_ONLY))]` aliases and service-key guards are recognised.
+- **Ownership in the service layer (`idor-missing-ownership`):** not reported when the auth parameter and the path id reach the same call (`team.revoke(ctx, member_id)`), when an object built from the auth parameter looks the id up (`Editor(access).page(page_id)`), or when the handler never takes the path id because a dependency resolves it.
+- **Label constants are not secrets:** `PASSWORD_RESET = "auth.password_reset"`, `PASSWORD = "password"`, `PASSWORD_TOO_SHORT = "PASSWORD_TOO_SHORT"` are no longer blocking. Mixed case, digits, spaces or extra words (`"prod-jwt-secret-key-..."`, `"db_password_2026"`) stay reported.
+- **Static SQL interpolation:** f-string / `%` / `.format` SQL is not reported when every interpolated piece is a literal, a module constant, a loop variable over constants, `", ".join(CONSTANT)`, or a name the function validates and rejects otherwise (`if not PATTERN.fullmatch(name): raise`, `if name not in ALLOWED: raise`). `.match` is not accepted (it anchors only the start). Request values stay blocking.
+- **Health probes:** a dependency-free `/health` next to a DB-backed `/health/ready` (or `/readyz`) counts as the liveness probe.
+
+### Tests
+- New `layered-auth` fixture: each change has a decoy and a paired planted case that must still be caught; 149 checks.
+
 ## [0.3.1] - 2026-12-04
 
 ### Added

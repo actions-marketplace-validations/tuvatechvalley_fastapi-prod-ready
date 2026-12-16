@@ -1,0 +1,83 @@
+{
+  "must": [
+    {
+      "title": "Unauthenticated /{id} endpoint (IDOR risk)",
+      "level": "blocking",
+      "detail_contains": "/open/files/{file_id}",
+      "detail_not_contains": "/public/sites/"
+    },
+    {
+      "title": "Unauthenticated /{id} endpoint (IDOR risk)",
+      "level": "blocking",
+      "detail_contains": "/open/files/{file_id}",
+      "detail_not_contains": "/panel/"
+    },
+    {
+      "title": "/{id} endpoint missing ownership filter (IDOR check)",
+      "level": "warning",
+      "detail_contains": "/panel/invoices/{invoice_id}/raw",
+      "detail_not_contains": "/panel/invoices/{invoice_id})"
+    },
+    {
+      "title": "/{id} endpoint missing ownership filter (IDOR check)",
+      "level": "warning",
+      "detail_contains": "/panel/invoices/{invoice_id}/raw",
+      "detail_not_contains": "/panel/pages/"
+    },
+    {
+      "title": "Hardcoded secret or database credential in source code",
+      "level": "blocking",
+      "detail_contains": "app/legacy.py:3 (hardcoded DB_PASSWORD)",
+      "detail_not_contains": "labels.py"
+    },
+    {
+      "title": "Hardcoded secret or database credential in source code",
+      "level": "blocking",
+      "detail_contains": "app/legacy.py:4 (hardcoded ADMIN_PASSWORD)",
+      "detail_not_contains": "labels.py"
+    },
+    {
+      "title": "Hardcoded secret or database credential in source code",
+      "level": "blocking",
+      "detail_contains": "app/legacy.py:5 (hardcoded SESSION_SECRET)",
+      "detail_not_contains": "labels.py"
+    },
+    {
+      "title": "Dynamic SQL string interpolation (SQL injection risk)",
+      "level": "blocking",
+      "detail_contains": "app/services/search.py",
+      "detail_not_contains": "app/services/sql.py"
+    },
+    {
+      "title": "Dynamic SQL string interpolation (SQL injection risk)",
+      "level": "blocking",
+      "detail_contains": "app/services/search.py:19",
+      "detail_not_contains": "app/services/sql.py"
+    },
+    {
+      "title": "/{id} endpoint missing ownership filter (IDOR check)",
+      "level": "warning",
+      "detail_contains": "/panel/invoices/{invoice_id}/raw",
+      "detail_not_contains": "/panel/sites/"
+    },
+    {
+      "title": "/{id} endpoint missing ownership filter (IDOR check)",
+      "level": "warning",
+      "detail_contains": "/panel/invoices/{invoice_id}/raw",
+      "detail_not_contains": "/public/sites/{site_id}/menu"
+    },
+    {
+      "title": "Some Python files could not be parsed (audit incomplete)",
+      "level": "warning",
+      "detail_contains": "app/broken_syntax.py:4"
+    },
+    {
+      "title": "Separate /healthz (liveness) and /readyz (DB readiness) endpoints",
+      "level": "ok"
+    }
+  ],
+  "must_not": [
+    {"title": "Health endpoints do not separate /healthz and DB-backed /readyz"},
+    {"title": "Placeholder secret default with no startup check"}
+  ]
+}
