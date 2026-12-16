@@ -210,6 +210,10 @@ AUTH_DEPENDENCY_HINTS = (
     "kimlik",
     "giris",
     "yonetici",
+    "owner",
+    "member",
+    "access",
+    "service_key",
 )
 
 RBAC_PRIVILEGED_HINTS = (
@@ -547,6 +551,125 @@ def collect_router_auth_vars(tree: ast.AST) -> tuple[set[str], set[str]]:
                             if _expr_has_rbac_hint(deps):
                                 rbac.add(target.id)
     return protected, rbac
+
+
+def _rel_dotted(rel: str) -> str:
+    parts = [x for x in Path(rel).with_suffix("").parts if x != "__init__"]
+    return ".".join(parts)
+
+
+def _modules_match(file_dotted: str, module: str) -> bool:
+    if not file_dotted or not module:
+        return False
+    return (
+        file_dotted == module
+        or file_dotted.endswith("." + module)
+        or module.endswith("." + file_dotted)
+    )
+
+
+def collect_included_auth_routers(
+    parsed: list[tuple[str, ast.Module]],
+) -> list[tuple[str, str, bool]]:
+    """Routers protected where they are mounted: `app.include_router(r, dependencies=[Depends(auth)])`.
+
+    Returns (module, router variable, rbac) triples. `dependencies=` may be inline or a
+    list assigned to a name in the same file (`guarded = [...]`).
+    """
+    found: list[tuple[str, str, bool]] = []
+    for rel, tree in parsed:
+        here = _rel_dotted(rel)
+        mod_aliases, sym_imports = collect_imports(tree)
+        named_values: dict[str, list[ast.AST]] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        named_values.setdefault(target.id, []).append(node.value)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                named_values.setdefault(node.target.id, []).append(node.value)
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+                continue
+            if node.func.attr != "include_router" or not node.args:
+                continue
+            deps = get_kwarg(node, "dependencies")
+            if deps is None:
+                continue
+            resolved: list[ast.AST] = [deps]
+            if isinstance(deps, ast.Name):
+                resolved = named_values.get(deps.id, [])
+            if not any(_has_depends_call(v) and _expr_has_auth_hint(v) for v in resolved):
+                continue
+            rbac = any(_expr_has_rbac_hint(v) for v in resolved)
+            target = node.args[0]
+            if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+                head = target.value.id
+                if head in sym_imports:
+                    mod, name = sym_imports[head]
+                    module = f"{mod}.{name}" if mod else name
+                elif head in mod_aliases:
+                    module = mod_aliases[head]
+                else:
+                    module = head
+                found.append((module, target.attr, rbac))
+            elif isinstance(target, ast.Name):
+                if target.id in sym_imports:
+                    mod, name = sym_imports[target.id]
+                    found.append((mod, name, rbac))
+                else:
+                    found.append((here, target.id, rbac))
+    return found
+
+
+def _auth_scope_delegated(func: ast.AST, auth_params: set[str], id_params: set[str]) -> bool:
+    """True when the caller's auth context and the object id reach the same call.
+
+    Layered code scopes the lookup in a service: `team.revoke(ctx, member_id)`,
+    `Editor(access).page(page_id)` or `access.invoices.get(invoice_id)`. Names
+    built from the auth parameter (`editor = Editor(access)`) carry its scope.
+    A path id the handler does not take is resolved by the auth dependency.
+    """
+    if not id_params:
+        return False
+    args = getattr(func, "args", None)
+    handler_params = {a.arg for a in (args.posonlyargs + args.args + args.kwonlyargs)} if args else set()
+    if not id_params & handler_params:
+        # The path id never reaches the handler: a dependency consumes it
+        # (`Depends(site(OWNER))` resolving `{site_id}`), so the scoping lives there.
+        return True
+    if not auth_params:
+        return False
+    id_params = id_params & handler_params
+    body = getattr(func, "body", [])
+    scoped = set(auth_params)
+    changed = True
+    while changed:
+        changed = False
+        for stmt in body:
+            for sub in ast.walk(stmt):
+                if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
+                    name = sub.targets[0].id
+                    if name not in scoped and any(
+                        isinstance(n, ast.Name) and n.id in scoped for n in ast.walk(sub.value)
+                    ):
+                        scoped.add(name)
+                        changed = True
+
+    def _names(nodes: list[ast.AST]) -> set[str]:
+        return {n.id for x in nodes for n in ast.walk(x) if isinstance(n, ast.Name)}
+
+    for stmt in body:
+        for sub in ast.walk(stmt):
+            if not isinstance(sub, ast.Call):
+                continue
+            arg_names = _names(list(sub.args) + [kw.value for kw in sub.keywords])
+            if not arg_names & id_params:
+                continue
+            receiver = _names([sub.func.value]) if isinstance(sub.func, ast.Attribute) else set()
+            if (arg_names | receiver) & scoped:
+                return True
+    return False
 
 
 def collect_router_prefixes(tree: ast.AST) -> dict[str, str]:
@@ -1319,7 +1442,7 @@ def _check_rmw_in_function(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool
                 chain = dotted_name(node.func.value) if isinstance(node.func, ast.Attribute) else ""
                 if "update" in chain.lower() or any(
                     isinstance(sub, ast.Call) and dotted_name(sub.func).endswith("update")
-                    for sub in ast.walk(node.func.value)
+                    for sub in (ast.walk(node.func.value) if isinstance(node.func, ast.Attribute) else ())
                 ):
                     has_atomic_update_where = True
             if isinstance(node.func, ast.Attribute) and node.func.attr == "add":
@@ -1685,9 +1808,11 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
     has_readiness = False
     readiness_checks_db = False
     generic_health_locs: list[str] = []
+    generic_health_is_liveness = False
 
     # Pass 1: parse all files, identify CLI/seed files, ORM relationships, BaseSettings CORS wildcards, and sync blocking helpers
     parsed_files: list[tuple[Path, str, list[str], ast.Module, bool]] = []
+    unparsed_files: list[str] = []
     file_blocking_helpers: dict[str, dict[str, str]] = {}
     module_blocking_helpers: dict[str, dict[str, str]] = {}
     orm_lazy_rels: dict[str, set[str]] = {}
@@ -1697,7 +1822,9 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
         src = "\n".join(lines)
         try:
             tree = ast.parse(src, filename=str(path))
-        except SyntaxError:
+        except (SyntaxError, ValueError) as exc:
+            line = getattr(exc, "lineno", None)
+            unparsed_files.append(f"{rel_posix(path, root)}:{line}" if line else rel_posix(path, root))
             continue
         rel = rel_posix(path, root)
         is_cli = is_cli_or_seed_file(rel, tree)
@@ -1749,10 +1876,18 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                 for mkey in _rel_to_module_keys(rel):
                     module_blocking_helpers.setdefault(mkey, {}).update(helpers_here)
 
+    included_auth_routers = collect_included_auth_routers([(rel, tree) for _p, rel, _l, tree, _c in parsed_files])
+
     # Pass 2: full AST audit
     for _path, rel, lines, tree, is_cli in parsed_files:
         mod_aliases, sym_imports = collect_imports(tree)
         router_auth_vars, router_rbac_vars = collect_router_auth_vars(tree)
+        here_dotted = _rel_dotted(rel)
+        for inc_module, inc_var, inc_rbac in included_auth_routers:
+            if _modules_match(here_dotted, inc_module):
+                router_auth_vars.add(inc_var)
+                if inc_rbac:
+                    router_rbac_vars.add(inc_var)
         router_prefixes = collect_router_prefixes(tree)
         dict_vars = _collect_dict_vars(tree)
         has_connect_timeout_listener = _has_connect_event_stmt_timeout(tree)
@@ -2075,6 +2210,10 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                                     readyz_no_503_locs.append(f"{rel}:{node.lineno} ({norm_path})")
                     elif _health_path_matches(norm_path, HEALTH_GENERIC_PATHS, generic=True):
                         generic_health_locs.append(f"{rel}:{node.lineno} ({norm_path})")
+                        # A dependency-free `/health` next to a DB-backed readiness route is the liveness probe.
+                        generic_src = ast.dump(node)
+                        if not any(k in generic_src for k in ("execute", "SELECT 1", "select 1", "ping", "connect", "Depends")):
+                            generic_health_is_liveness = True
 
                     param_pairs = _function_param_defaults(node)
                     db_params: set[str] = set()
@@ -2082,6 +2221,7 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                     upload_params: set[str] = set()
                     has_auth_dep = False
                     has_rbac_dep = False
+                    auth_params: set[str] = set()
 
                     if isinstance(dec_call.func, ast.Attribute) and isinstance(dec_call.func.value, ast.Name):
                         if dec_call.func.value.id in router_auth_vars:
@@ -2111,10 +2251,12 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                             _expr_has_auth_hint(default or arg.annotation) or any(h in arg.arg.lower() for h in AUTH_DEPENDENCY_HINTS)
                         ):
                             has_auth_dep = True
+                            auth_params.add(arg.arg)
                             if _expr_has_rbac_hint(default) or _expr_has_rbac_hint(arg.annotation) or any(h in arg.arg.lower() for h in RBAC_PRIVILEGED_HINTS):
                                 has_rbac_dep = True
                         if ann_base in auth_aliases:
                             has_auth_dep = True
+                            auth_params.add(arg.arg)
                             if ann_base in rbac_aliases or any(h in ann_base.lower() for h in RBAC_PRIVILEGED_HINTS):
                                 has_rbac_dep = True
                         if (
@@ -2175,6 +2317,9 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
                                 body_text = "".join(ast.dump(s) for s in node.body).lower()
                                 has_ownership = any(h in body_text for h in OWNERSHIP_HINTS)
                                 if not has_ownership:
+                                    id_params = set(re.findall(r"\{([^}:]*id[^}:]*)(?::[^}]*)?\}", route_path, re.IGNORECASE))
+                                    has_ownership = _auth_scope_delegated(node, auth_params, id_params)
+                                if not has_ownership:
                                     idor_no_owner.append(f"{rel}:{node.lineno} ({method} {route_path})")
 
     def _dedup(items: list[str]) -> list[str]:
@@ -2186,6 +2331,22 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
     async_lazy_rel_locs = _dedup(async_lazy_rel_locs)
 
     findings: list[Finding] = []
+    if unparsed_files:
+        findings.append(
+            Finding(
+                id="unparsed-files",
+                section="Audit coverage",
+                level="warning",
+                title="Some Python files could not be parsed (audit incomplete)",
+                detail=(
+                    f"Python {sys.version_info.major}.{sys.version_info.minor} could not parse these files, so no check "
+                    f"covered them and findings that depend on them (routers, health probes, auth) may be wrong: "
+                    f"{', '.join(unparsed_files)}."
+                ),
+                fix="Run the audit with the Python version the project targets (newer syntax such as unparenthesized `except A, B:` needs 3.14), or fix the syntax error.",
+                locations=unparsed_files,
+            )
+        )
 
     if blocking_calls:
         findings.append(
@@ -2499,6 +2660,8 @@ def audit_project(root: Path, *, concurrency_only: bool = False) -> list[Finding
         )
 
     if has_fastapi_routes:
+        if not has_liveness and has_readiness and generic_health_is_liveness:
+            has_liveness = True
         if has_liveness and has_readiness and readiness_checks_db:
             findings.append(
                 Finding(

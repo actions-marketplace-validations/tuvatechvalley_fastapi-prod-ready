@@ -67,6 +67,106 @@ PLACEHOLDER_SECRET_HINT_RE = re.compile(
 )
 
 
+def _value_is_own_label(target_name: str, value: str) -> bool:
+    """`PASSWORD_RESET = "auth.password_reset"`: an event / error / enum label, not a secret."""
+    name = target_name.split(".")[-1].lower()
+    # Labels are single-case identifiers: the name itself (`PASSWORD_TOO_SHORT`,
+    # `password`) or the name under a namespace (`auth.password_reset`). Digits,
+    # mixed case, spaces or extra words (`prod-jwt-secret-key-...`) stay reported.
+    if not name or not re.fullmatch(r"[a-z][a-z_.:\-]*|[A-Z][A-Z_.:\-]*", value):
+        return False
+    v = value.lower().replace("-", "_")
+    if v == name or re.sub(r"[.:/]", "_", v) == name:
+        return True
+    return v.endswith(name) and v[-len(name) - 1] in ".:/"
+
+
+def _literal_strings(node: ast.AST | None) -> bool:
+    """A string/number literal, or a tuple/list/set of them."""
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, (str, int, float))
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(_literal_strings(e) for e in node.elts)
+    return False
+
+
+def _module_literal_names(tree: ast.Module) -> set[str]:
+    names: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign) and _literal_strings(stmt.value):
+            names.update(t.id for t in stmt.targets if isinstance(t, ast.Name))
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and _literal_strings(stmt.value):
+            names.add(stmt.target.id)
+    return names
+
+
+def _enclosing_functions(tree: ast.AST) -> dict[int, ast.AST]:
+    owner: dict[int, ast.AST] = {}
+    for fn in ast.walk(tree):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for sub in ast.walk(fn):
+                owner[id(sub)] = fn  # ast.walk is breadth-first: the innermost function wins
+    return owner
+
+
+def _guard_rejects(test: ast.AST, name: str) -> bool:
+    """`not PATTERN.fullmatch(name)`, `not re.fullmatch(p, name)` or `name not in ALLOWED`.
+
+    `match` is not enough: it anchors only the start, so `app_x(); DROP TABLE t` passes.
+    """
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not) and isinstance(test.operand, ast.Call):
+        call = test.operand
+        if dotted_name(call.func).split(".")[-1] == "fullmatch":
+            return any(isinstance(a, ast.Name) and a.id == name for a in call.args)
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.NotIn):
+        return isinstance(test.left, ast.Name) and test.left.id == name
+    return False
+
+
+def _name_is_static(name: str, fn: ast.AST | None, consts: set[str]) -> bool:
+    if name in consts:
+        return True
+    if fn is None:
+        return False
+    for sub in ast.walk(fn):
+        if isinstance(sub, ast.If) and _guard_rejects(sub.test, name):
+            if any(isinstance(x, (ast.Raise, ast.Return)) for x in sub.body):
+                return True
+    assigned: list[ast.AST] = []
+    for sub in ast.walk(fn):
+        if isinstance(sub, ast.arg) and sub.arg == name:
+            return False
+        if isinstance(sub, (ast.For, ast.AsyncFor)) and isinstance(sub.target, ast.Name) and sub.target.id == name:
+            assigned.append(sub.iter)
+        elif isinstance(sub, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in sub.targets):
+            assigned.append(sub.value)
+    return bool(assigned) and all(
+        _literal_strings(v) or (isinstance(v, ast.Name) and v.id in consts) for v in assigned
+    )
+
+
+def _sql_expr_is_static(node: ast.AST, fn: ast.AST | None, consts: set[str]) -> bool:
+    """Every interpolated piece comes from a literal, a module constant, a loop over constants,
+    or a name the function validates (regex / allow-list) and rejects otherwise."""
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.Name):
+        return _name_is_static(node.id, fn, consts)
+    if isinstance(node, ast.JoinedStr):
+        return all(
+            _sql_expr_is_static(v.value, fn, consts) for v in node.values if isinstance(v, ast.FormattedValue)
+        )
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+        return _sql_expr_is_static(node.left, fn, consts) and _sql_expr_is_static(node.right, fn, consts)
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return all(_sql_expr_is_static(e, fn, consts) for e in node.elts)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Constant):
+        # "', '.join(TABLES)" / "...".format(CONST)
+        if node.func.attr in {"join", "format"}:
+            return all(_sql_expr_is_static(a, fn, consts) for a in list(node.args) + [k.value for k in node.keywords])
+    return False
+
+
 def _collect_secret_guards(py_files: list[Path]) -> set[str]:
     """String literals the project compares secrets against at startup.
 
@@ -248,6 +348,8 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
             continue
 
         main_guard_lines = _collect_main_guard_lines(tree)
+        module_consts = _module_literal_names(tree)
+        enclosing = _enclosing_functions(tree)
         jwt_names = _jwt_module_aliases(tree)
         is_cli = is_cli_or_seed_file(rel, tree)
 
@@ -272,7 +374,12 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
                     if not matched_pat and len(val) >= 8 and val.lower() not in PLACEHOLDER_SECRETS:
                         for t in assign_targets:
                             tname = dotted_name(t)
-                            if tname and SENSITIVE_VAR_RE.search(tname) and not val.startswith(("${", "env:", "os.")):
+                            if (
+                                tname
+                                and SENSITIVE_VAR_RE.search(tname)
+                                and not val.startswith(("${", "env:", "os."))
+                                and not _value_is_own_label(tname, val)
+                            ):
                                 if PLACEHOLDER_SECRET_HINT_RE.search(val):
                                     if not any(val == g or val.startswith(g) for g in secret_guards):
                                         placeholder_secrets.append(f"{rel}:{node.lineno} ({tname})")
@@ -308,7 +415,7 @@ def scan_forbidden(root: Path) -> tuple[list[Finding], int, int]:
                         or (isinstance(arg0, ast.BinOp) and isinstance(arg0.op, (ast.Mod, ast.Add)))
                         or (isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Attribute) and arg0.func.attr == "format")
                     )
-                    if is_dynamic_sql:
+                    if is_dynamic_sql and not _sql_expr_is_static(arg0, enclosing.get(id(node)), module_consts):
                         sql_injection.append(f"{rel}:{node.lineno} ({fname})")
 
                 if base in {"debug", "info", "warning", "warn", "error", "critical", "exception"}:

@@ -14,6 +14,8 @@ python <skill>/scripts/verify.py <project> [--skip-tests] [--migrations-since <r
 
 Default report directory: `<project>/reports/fastapi-prod-ready/` (added to `.gitignore` by `install.py`).
 
+Run the scripts with the Python version the project targets. A file the interpreter cannot parse (e.g. `except A, B:` below 3.14) is not audited; the report lists it under **Some Python files could not be parsed (audit incomplete)**: treat the verdict as partial until it is gone.
+
 | Output file | Contents |
 |---|---|
 | `BACKEND_REPORT.md` | Verdict, detected stack, gate summary, ❌ Blocking, ⚠️ Warnings, 📝 Manual, ✅ Passed |
